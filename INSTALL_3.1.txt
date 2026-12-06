@@ -1,0 +1,108 @@
+DONUT MANAGER 3.1 — DASHBOARD VPN SETUP
+Existing Ubuntu VPS installation, servers explicitly permitting automated clients and VPN use only.
+The dashboard now saves authorized domain or public IPv4 endpoints and uploads trusted .ovpn
+files with OpenVPN username/password. The five slot connect/disconnect actions use
+a restricted local systemd socket. No VPN credentials belong in GitHub.
+
+A. TERMUX — download ZIP and upload source first
+pkg install git gh unzip openssh -y
+termux-setup-storage
+gh auth status
+# If needed: gh auth login
+cd ~
+WORK=$(mktemp -d)
+unzip -q ~/storage/downloads/Donut_Manager_3.1_Domain_VPN.zip -d "$WORK"
+cd "$WORK"
+git init -b main
+git add -A
+git status --short
+git commit -m "Donut Manager 3.1 dashboard VPN setup"
+gh repo create NotIND/donut-manager-v31-domain --public --source=. --remote=origin --push
+GIT_TERMINAL_PROMPT=0 git ls-remote https://github.com/NotIND/donut-manager-v31-domain.git HEAD
+# Continue only when a commit hash is returned. If name exists choose a fresh name consistently.
+
+B. VPS — update existing install (do not overwrite bedrock.js or runtime data)
+ssh -i ~/.ssh/vps_key ubuntu@3.27.220.144
+cd ~
+git clone https://github.com/NotIND/donut-manager-v31-domain.git
+sudo systemctl stop donut-manager
+cd ~/donut-manager
+BACKUP=$(mktemp -d "$HOME/donut-v31-backup-XXXXXX")
+chmod 700 "$BACKUP"
+cp -a public src scripts data "$BACKUP/"
+echo "Backup: $BACKUP"
+# Stop only the isolated VPN workers if they were previously installed.
+# This does not stop the separate host Proton service.
+for i in 1 2 3 4 5; do
+  if systemctl cat "dmvpn-worker@$i.service" >/dev/null 2>&1; then
+    sudo systemctl disable --now "dmvpn-worker@$i.service"
+    sudo systemctl stop "dmvpn-openvpn@$i.service" "dmvpn-net@$i.service"
+  fi
+done
+cp ~/donut-manager-v31-domain/public/{app.js,index.html,style.css} public/
+cp ~/donut-manager-v31-domain/src/{manager.js,server.js,vpn-controller.js,vpn-worker.js,vpn-guard.js,vpn-admin.js} src/
+cp ~/donut-manager-v31-domain/scripts/{install-isolated-vpn.sh,verify-vpn-egress.sh} scripts/
+cp -a ~/donut-manager-v31-domain/scripts/vpn scripts/
+sudo apt-get update
+sudo apt-get install -y openvpn iproute2 iptables python3 curl
+# Host IPv4 forwarding is a global setting. Enable only on the dedicated VPS
+# after reviewing your firewall policy; existing host VPN is not reconfigured.
+sudo sysctl -w net.ipv4.ip_forward=1
+printf 'net.ipv4.ip_forward=1\n' | sudo tee /etc/sysctl.d/90-donut-vpn.conf
+bash scripts/install-isolated-vpn.sh
+sudo systemctl enable --now donut-manager
+sudo systemctl is-active donut-vpn-admin.socket donut-manager
+# Both should be active. This does not mean any VPN is connected yet.
+cat ~/donut-manager/data/dashboard-password
+
+C. DASHBOARD
+Use https://3.27.220.144:3000, admin and your existing password. Verify your
+existing TLS certificate fingerprint if your browser reports self-signed TLS:
+openssl x509 -in ~/donut-manager/data/tls-cert.pem -noout -fingerprint -sha256
+Restrict the AWS dashboard ingress to your own trusted IP. Do not share credentials.
+1. Server settings: enter domain name(s) or numerical public IPv4(s) of your authorized server, Java and
+   Bedrock ports, explicit versions. Confirm you have permission to use automated clients and VPN routing on these endpoints.
+   The 'Use Java address for Bedrock' button copies the address. Save.
+2. VPN tunnel status > Manage VPN 1. Choose your provider's .ovpn file on your
+   phone. Enter authorized OpenVPN service credentials (not Microsoft credentials).
+   Save configuration, then Connect VPN. Refresh status until worker active and
+   the main panel shows a route-ready tunnel. Repeat for the other authorized slots.
+   Run bash scripts/verify-vpn-egress.sh to check all five actual public exit IPs.
+   Do not run accounts across slots with duplicate or unverified exit IPs.
+3. Assign a VPN in an account, save slot, then start one bot. Confirm its exit
+   address from your authorized Minecraft server's logs. The local tunnel IP shown in
+   the dashboard is not its public exit IP. Five tunnels can share exit IPs.
+4. Domains are resolved to public IPv4 addresses when saved; the worker firewall
+   uses those addresses. Java connects to the first pinned IPv4, retaining the
+   original handshake hostname. Explicit ports only; DNS SRV is not supported.
+   If DNS changes, disconnect all five slots, save settings again and reconnect.
+   To change endpoints, disconnect all five slots first and wait until inactive.
+   To replace a profile, disconnect that slot first. Reconnect after saving.
+5. A bot with no selected or route-ready VPN cannot start. Existing account
+   profiles, saved Microsoft authentication and TLS are kept by the copy update.
+
+Supported uploads: trusted Linux OpenVPN client profile, numeric public IPv4
+remote(s), inline CA, supported client options; maximum 48 KB. Unsupported
+options are rejected; executable hooks and conflicting route directives are not
+used. Credentials and profiles are root-only files under /etc/donut-vpn/slotN.
+Do not expose the management socket to the network or grant arbitrary sudo.
+The authenticated dashboard administrator is authorized to configure authorized
+server endpoints; the root helper resolves and validates public IPv4/ports and uses fixed operations.
+
+D. TROUBLESHOOTING
+sudo systemctl status donut-vpn-admin.socket donut-manager --no-pager
+sudo systemctl status dmvpn-worker@1.service dmvpn-openvpn@1.service --no-pager
+sudo journalctl -u dmvpn-openvpn@1.service -n 40 --no-pager
+sudo ip netns exec dmvpn1 curl -4 --interface tun0 --max-time 15 https://api.ipify.org
+The curl result is the public IPv4, not the dashboard tunnel address. Redact
+credentials from any shared logs. Do not start 25 bots before verifying one.
+
+E. LIMITATIONS AND ROLLBACK
+Automated tests cover mock systemd, profile validation, local socket and worker
+RPC. Actual root service activation, live OpenVPN sessions, firewall isolation,
+Minecraft login and browser interaction need a controlled VPS test.
+If the update fails, stop the dashboard and all isolated worker/openvpn/net units,
+stop and disable donut-vpn-admin.socket, then restore public/src/scripts from
+the private backup. Keep current data if possible. This does not restore old
+root-owned target/profile settings; back those up separately if needed.
+The existing host VPN service is not modified by this installer.
